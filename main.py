@@ -386,8 +386,7 @@ def _search_card_by_name(page: Page, holder_name: str) -> None:
             time.sleep(2)
             return
 
-    log.debug("Поле поиска не найдено — ищем без фильтра")
-
+    log.debug("Поле поиска не найдено — ищу без фильтра")
 
 def _extract_card_id_from_url(url: str) -> Optional[str]:
     patterns = [
@@ -402,30 +401,93 @@ def _extract_card_id_from_url(url: str) -> Optional[str]:
             return m.group(1)
     return None
 
+def _show_all_cards_on_page(page: Page) -> None:
+    """Показывает все карты на странице для отладки."""
+    log.info("  📋 Все карты на странице:")
+
+    for selector in CARD_ROW_SELECTORS:
+        rows = page.locator(selector)
+        count = rows.count()
+        if count > 0:
+            log.info(f"    Найдено строк по селектору '{selector}': {count}")
+            for i in range(min(count, 10)):  # Показываем первые 10
+                try:
+                    text = rows.nth(i).inner_text()
+                    # Очищаем текст от лишних пробелов
+                    text = ' '.join(text.split())
+                    log.info(f"      [{i}] {text[:100]}")
+                except Exception as e:
+                    log.debug(f"        Ошибка чтения строки {i}: {e}")
+            return
+
+    # Если не нашли по основным селекторам, ищем все возможные карточки
+    all_cards = page.locator('[class*="card"], [class*="row"]').first
+    if all_cards.count() > 0:
+        log.info(f"    Найдено элементов с 'card' в классе: {all_cards.count()}")
+
+
 
 def get_card_id(page: Page, holder_name: str) -> Optional[str]:
     log.info(f"🔍 Ищу карту: {holder_name}")
+
+    # Ждем загрузки таблицы
+    time.sleep(2)
+
+    # Показываем что есть на странице ДО поиска
+    _show_all_cards_on_page(page)
+
+    # Пробуем найти поле поиска и фильтруем
     _search_card_by_name(page, holder_name)
 
-    name_parts = [p for p in holder_name.upper().split() if len(p) > 2]
+    # Разбиваем ФИО на части для поиска
+    name_parts = [p.upper().strip() for p in holder_name.split() if len(p.strip()) > 2]
+    if not name_parts:
+        log.error("  ✗ Не удалось разобрать ФИО")
+        return None
+
+    log.info(f"  🔍 Ищу по частям: {name_parts}")
 
     # Перебираем известные селекторы строк
     for selector in CARD_ROW_SELECTORS:
         rows = page.locator(selector)
         count = rows.count()
+
         if count == 0:
+            log.debug(f"  Селектор '{selector}' не дал результатов")
             continue
 
-        log.debug(f"Найдено {count} строк по: {selector}")
+        log.info(f"  ✓ Найдено {count} строк по селектору: {selector}")
 
+        # Ищем совпадение
         for i in range(count):
             try:
                 elem = rows.nth(i)
                 text = elem.inner_text().upper()
+                # Очищаем от лишних пробелов
+                text_clean = ' '.join(text.split())
 
-                if any(part in text for part in name_parts):
-                    log.info(f"✓ Строка совпала: {text[:60].strip()}")
-                    elem.click()
+                # Считаем сколько частей имени найдено
+                matches = sum(1 for part in name_parts if part in text)
+                match_percent = matches / len(name_parts) * 100
+
+                log.debug(f"    Строка [{i}]: {text_clean[:80]}... (совпадение: {match_percent:.0f}%)")
+
+                # Если найдено хотя бы 2 части имени или 100% совпадение
+                if matches >= 2 or (matches == 1 and len(name_parts) == 1):
+                    log.info(f"  ✓ Строка совпала ({match_percent:.0f}%): {text_clean[:60]}")
+
+                    # Кликаем на строку
+                    try:
+                        elem.click()
+                        log.info("  ✓ Клик по строке выполнен")
+                    except Exception as e:
+                        log.warning(f"  ⚠ Не удалось кликнуть: {e}")
+                        # Пробуем кликнуть на первую ссылку в строке
+                        try:
+                            elem.locator('a').first.click()
+                            log.info("  ✓ Клик по ссылке в строке")
+                        except:
+                            pass
 
                     # Ждём навигации
                     try:
@@ -434,92 +496,204 @@ def get_card_id(page: Page, holder_name: str) -> Optional[str]:
                         pass
                     time.sleep(2)
 
+                    # Пробуем извлечь card_id
                     card_id = _extract_card_id_from_url(page.url)
                     if card_id:
-                        log.info(f"✓ card_id: {card_id}")
+                        log.info(f"  ✓ card_id извлечён из URL: {card_id}")
                         return card_id
 
-                    log.warning(f"Не удалось извлечь card_id из URL: {page.url}")
+                    # Если не извлекли из URL, ищем в href
+                    log.warning(f"  ⚠ Не удалось извлечь card_id из URL: {page.url}")
+                    # Возвращаемся назад
+                    try:
+                        page.go_back()
+                        page.wait_for_load_state("domcontentloaded", timeout=10000)
+                    except:
+                        pass
+                    time.sleep(1)
+
             except Exception as e:
-                log.debug(f"Ошибка при обработке строки {i}: {e}")
+                log.debug(f"  Ошибка при обработке строки {i}: {e}")
+                continue
 
     # Запасной вариант — ищем ссылки с числовым ID
+    log.info("  🔍 Запасной вариант: поиск по ссылкам...")
     links = page.locator('a[href*="card"], a[href*="limits"]')
+    log.debug(f"    Найдено ссылок: {links.count()}")
+
     for i in range(links.count()):
         try:
             link = links.nth(i)
             text = link.inner_text().upper()
+            href = link.get_attribute("href") or ""
+
+            # Проверяем совпадение с именем
             if any(part in text for part in name_parts):
-                href    = link.get_attribute("href") or ""
                 card_id = _extract_card_id_from_url(href)
                 if card_id:
-                    log.info(f"✓ Карта найдена по ссылке, card_id: {card_id}")
-                    link.click()
-                    time.sleep(2)
-                    return card_id
-        except Exception as e:
-            log.debug(f"Ошибка при обработке ссылки {i}: {e}")
+                    log.info(f"  ✓ Карта найдена по ссылке, card_id: {card_id}")
+                    try:
+                        link.click()
+                        time.sleep(2)
+                        return card_id
+                    except Exception as e:
+                        log.warning(f"  ⚠ Не удалось кликнуть по ссылке: {e}")
+                        return card_id  # Возвращаем ID даже если не кликнули
 
-    log.error(f"✗ Карта не найдена для: {holder_name}")
+        except Exception as e:
+            log.debug(f"  Ошибка при обработке ссылки {i}: {e}")
+
+    # Если не нашли — делаем скриншот для отладки
+    log.error(f"  ✗ Карта не найдена для: {holder_name}")
+    try:
+        safe_name = "".join(c for c in holder_name if c.isalnum() or c in " _-")
+        page.screenshot(path=f"debug_not_found_{safe_name[:30]}.png")
+        log.info(f"  📸 Скриншот сохранен: debug_not_found_{safe_name[:30]}.png")
+    except Exception as e:
+        log.debug(f"  Не удалось сделать скриншот: {e}")
+
     return None
 
 # ============================================================
 # УСТАНОВКА ЛИМИТОВ
 # ============================================================
 def _navigate_to_limits(page: Page, card_id: str) -> bool:
-    """Открывает страницу лимитов, перебирая возможные URL."""
+    """Открывает страницу лимитов с повторными попытками и ожиданием полной загрузки."""
+    TARGET_BTN = '[data-test-id="card-limits__settings-button"]'
+    MAX_RETRIES = 2  # Количество повторных попыток
+
     for pattern in LIMITS_URL_PATTERNS:
         url = pattern.format(base=BASE, card_id=card_id)
         log.debug(f"Пробую URL: {url}")
-        try:
-            page.goto(url, wait_until="domcontentloaded", timeout=TIMEOUTS["navigation"])
-            time.sleep(2)
-            btn = page.locator('[data-test-id="card-limits__settings-button"]')
-            if btn.count() > 0 and btn.first.is_visible():
-                log.info(f"✓ Страница лимитов: {url}")
-                return True
-        except Exception as e:
-            log.debug(f"Ошибка при загрузке {url}: {e}")
 
-    log.error("✗ Не удалось загрузить страницу лимитов")
+        for attempt in range(MAX_RETRIES + 1):
+            try:
+                # 1. Переход на страницу
+                page.goto(url, wait_until="domcontentloaded", timeout=TIMEOUTS["navigation"])
+
+                # 2. Ждём появления кнопки настроек (главный признак готовности страницы)
+                # Увеличиваем таймаут до 20 сек, чтобы SPA успел отрисовать интерфейс
+                page.wait_for_selector(TARGET_BTN, timeout=20000)
+
+                # 3. Проверяем, что кнопка действительно видна
+                if page.locator(TARGET_BTN).first.is_visible():
+                    log.info(f"✓ Страница лимитов полностью загружена: {url}")
+                    return True
+                else:
+                    raise Exception("Кнопка настроек найдена в DOM, но не видна на экране")
+
+            except Exception as e:
+                log.debug(f"Попытка {attempt + 1}/{MAX_RETRIES + 1} не удалась: {e}")
+
+                if attempt < MAX_RETRIES:
+                    log.info(f" Страница ещё грузится или временно недоступна, повторяю через 2 сек...")
+                    time.sleep(2)
+                    # Принудительная перезагрузка помогает сбросить "зависший" лоадер
+                    page.reload(wait_until="domcontentloaded", timeout=TIMEOUTS["navigation"])
+                else:
+                    log.debug(f"Все попытки для {url} исчерпаны, пробую следующий паттерн...")
+                    break  # Переходим к следующему URL-шаблону
+
+    log.error("✗ Не удалось загрузить страницу лимитов после всех попыток")
     return False
 
 
 def _disable_forbid_toggle(page: Page) -> bool:
     """Выключает тумблер 'Запретить все операции', если он включён."""
-    forbid_text = page.locator('span:has-text("Запретить все операции")')
+
+    # Ищем текст "Запретить все операции"
+    forbid_text = page.locator('span:has-text("Запретить все операции"), div:has-text("Запретить все операции")')
+
     if forbid_text.count() == 0:
-        log.debug("Тумблер 'Запретить все операции' не найден")
+        log.debug("Тумблер 'Запретить все операции' не найден — пропускаем")
         return True  # не критично, продолжаем
 
-    toggle = forbid_text.locator(
-        f'xpath=./ancestor::label[contains(@class, "{TOGGLE_ACTIVE_CLASS}")]'
-    )
+    log.info("🔍 Ищу тумблер 'Запретить все операции'...")
 
-    # Проверяем по aria-checked — надёжнее чем CSS-класс
-    aria = None
+    # Пробуем разные способы найти и выключить тумблер
+    toggle_clicked = False
+
+    # Способ 1: Ищем label рядом с текстом
     try:
-        parent = page.locator('label:has(span:has-text("Запретить все операции"))')
-        aria   = parent.first.get_attribute("aria-checked")
-    except Exception:
-        pass
+        label = page.locator('label:has(span:has-text("Запретить все операции")), label:has(div:has-text("Запретить все операции"))').first
+        if label.is_visible():
+            # Проверяем, включен ли тумблер
+            class_attr = label.get_attribute("class") or ""
+            aria_checked = label.get_attribute("aria-checked")
 
-    is_active = (aria == "true") or (
-        toggle.count() > 0
-    )
+            is_checked = (aria_checked == "true") or ("switch__checked" in class_attr)
 
-    if is_active:
+            if is_checked:
+                log.info("  Тумблер включен — выключаю...")
+                # Кликаем на сам label
+                label.click(force=True)
+                time.sleep(1)
+                toggle_clicked = True
+                log.info("✓ Тумблер 'Запретить все операции' выключен (способ 1)")
+            else:
+                log.debug("  Тумблер уже выключен")
+                toggle_clicked = True
+    except Exception as e:
+        log.debug(f"  Способ 1 не сработал: {e}")
+
+    # Способ 2: Ищем toggle по data-test-id
+    if not toggle_clicked:
         try:
-            label = page.locator('label:has(span:has-text("Запретить все операции"))')
-            label.first.click()
-            log.info("✓ Тумблер 'Запретить все операции' выключен")
-            time.sleep(2)
+            toggle = page.locator('[data-test-id*="forbid"], [data-test-id*="block-all"]').first
+            if toggle.is_visible():
+                toggle.click(force=True)
+                time.sleep(1)
+                toggle_clicked = True
+                log.info("✓ Тумблер 'Запретить все операции' выключен (способ 2)")
         except Exception as e:
-            log.warning(f"Не удалось кликнуть по тумблеру: {e}")
-            return False
-    else:
-        log.debug("Тумблер 'Запретить все операции' уже выключен")
+            log.debug(f"  Способ 2 не сработал: {e}")
 
+    # Способ 3: Ищем рядом с текстом через XPath
+    if not toggle_clicked:
+        try:
+            # Находим элемент с текстом и ищем label-родителя
+            text_elem = page.locator('text="Запретить все операции"').first
+            if text_elem.is_visible():
+                # Ищем label в пределах родительского контейнера
+                parent = text_elem.locator("xpath=ancestor::div[contains(@class, 'limits') or contains(@class, 'card')]//label").first
+                if parent.is_visible():
+                    parent.click(force=True)
+                    time.sleep(1)
+                    toggle_clicked = True
+                    log.info("✓ Тумблер 'Запретить все операции' выключен (способ 3)")
+        except Exception as e:
+            log.debug(f"  Способ 3 не сработал: {e}")
+
+    # Способ 4: Кликаем на сам переключатель (зеленый кружок)
+    if not toggle_clicked:
+        try:
+            # Ищем switch компонент рядом с текстом
+            switch = page.locator('.switch__component_hbk30, [class*="switch__"]').first
+            if switch.is_visible():
+                # Проверяем состояние
+                class_attr = switch.get_attribute("class") or ""
+                if "switch__checked" in class_attr:
+                    switch.click(force=True)
+                    time.sleep(1)
+                    toggle_clicked = True
+                    log.info("✓ Тумблер 'Запретить все операции' выключен (способ 4)")
+                else:
+                    log.debug("  Тумблер уже выключен")
+                    toggle_clicked = True
+        except Exception as e:
+            log.debug(f"  Способ 4 не сработал: {e}")
+
+    if not toggle_clicked:
+        log.warning("⚠ Не удалось выключить тумблер 'Запретить все операции' — продолжаем без него")
+        # Делаем скриншот для отладки
+        try:
+            page.screenshot(path="debug_toggle.png")
+            log.info("  📸 Скриншот сохранен: debug_toggle.png")
+        except:
+            pass
+        return False
+
+    time.sleep(2)  # Ждем применения изменения
     return True
 
 
@@ -543,32 +717,72 @@ def _fill_limit_fields(page: Page) -> bool:
 
     return all(results)
 
-
 def _enable_last_toggles(page: Page, count: int = 2) -> None:
-    """Включает последние N тумблеров на странице."""
-    toggles     = page.locator("label.switch__component_hbk30")
-    total       = toggles.count()
-    log.debug(f"Всего тумблеров: {total}")
+    """Включает тумблер 'Все покупки' (второй включится автоматически)."""
 
-    if total < count + 1:
-        log.warning(f"Недостаточно тумблеров (найдено {total}, нужно минимум {count + 1})")
-        return
+    # Достаточно включить только "Все покупки" - второй включится сам
+    sections_to_enable = [
+        ("Все покупки", "Запретить все покупки"),
+    ]
 
-    for i in range(total - count, total):
-        toggle     = toggles.nth(i)
-        class_attr = toggle.get_attribute("class") or ""
-        aria       = toggle.get_attribute("aria-checked")
+    for section_name, toggle_text in sections_to_enable:
+        try:
+            # Ищем тумблер по тексту "Запретить все покупки"
+            toggle_found = False
 
-        already_on = (aria == "true") or (TOGGLE_ACTIVE_CLASS in class_attr)
-        if not already_on:
-            try:
-                toggle.click()
-                log.info(f"  ✓ Включён тумблер #{i + 1}")
-                time.sleep(0.5)
-            except Exception as e:
-                log.warning(f"  ⚠ Не удалось включить тумблер #{i + 1}: {e}")
-        else:
-            log.debug(f"  Тумблер #{i + 1} уже включён")
+            # Способ 1: Ищем label с текстом
+            for try_text in [toggle_text, section_name]:
+                try:
+                    elements = page.locator(f'text="{try_text}"')
+                    if elements.count() > 0:
+                        # Проверяем соседние элементы на наличие toggle
+                        for i in range(elements.count()):
+                            elem = elements.nth(i)
+                            if elem.is_visible():
+                                # Ищем toggle рядом (в том же блоке)
+                                parent = elem.locator("xpath=ancestor::*[contains(@class, 'card') or contains(@class, 'block')][1]")
+                                if parent.count() > 0:
+                                    # Ищем input или label с toggle
+                                    toggle = parent.locator('input[type="checkbox"], label[class*="switch"], [role="switch"]').first
+                                    if toggle.is_visible():
+                                        toggle_found = True
+
+                                        # Проверяем состояние
+                                        is_checked = False
+                                        try:
+                                            if toggle.get_attribute("aria-checked") == "true":
+                                                is_checked = True
+                                            elif "checked" in (toggle.get_attribute("class") or ""):
+                                                is_checked = True
+                                            elif toggle.element_handle().query_selector("input"):
+                                                is_checked = toggle.locator("input").first.is_checked()
+                                        except:
+                                            pass
+
+                                        if not is_checked:
+                                            toggle.click()
+                                            time.sleep(1)
+                                            log.info(f"  ✓ Включён: {toggle_text}")
+                                        else:
+                                            log.debug(f"  ✓ {toggle_text} уже включён")
+
+                                        break
+                            if toggle_found:
+                                break
+                    if toggle_found:
+                        break
+                except Exception as e:
+                    log.debug(f"  Попытка {try_text} не удалась: {e}")
+                    continue
+
+            if not toggle_found:
+                log.warning(f"  ⚠ Не найден тумблер для '{section_name}'")
+
+        except Exception as e:
+            log.debug(f"  Ошибка: {e}")
+
+    # Ждем применения изменений
+    time.sleep(2)
 
 
 def set_limits(page: Page, card_id: str) -> bool:
@@ -664,11 +878,23 @@ def main() -> None:
             locale="ru-RU",
         )
         page = context.new_page()
-        page.goto(
-            f"{BASE}/cards/card-dashboard",
-            wait_until="domcontentloaded",
-            timeout=TIMEOUTS["navigation"],
-        )
+        # === Навигация с обработкой редиректов ===
+        try:
+            page.goto(
+                f"{BASE}/cards/card-dashboard",
+                wait_until="domcontentloaded",
+                timeout=TIMEOUTS["navigation"],
+            )
+        except Exception as e:
+            if "interrupted by another navigation" in str(e):
+                log.info(f"⚠ Навигация прервана редиректом. Текущий URL: {page.url}")
+                try:
+                    page.wait_for_load_state("domcontentloaded", timeout=10000)
+                except:
+                    pass
+            else:
+                raise e
+        # === Конец обработки ===
 
         print("  1. Залогинься в Альфа-Бизнес")
         print("  2. Дождись списка карт")
@@ -687,11 +913,24 @@ def main() -> None:
             print(f"  [{idx}/{len(HOLDERS)}] {holder}")
             print("=" * 58)
 
-            page.goto(
-                f"{BASE}/cards/card-dashboard",
-                wait_until="domcontentloaded",
-                timeout=TIMEOUTS["navigation"],
-            )
+            # === Навигация с обработкой редиректов ===
+            try:
+                page.goto(
+                    f"{BASE}/cards/card-dashboard",
+                    wait_until="domcontentloaded",
+                    timeout=TIMEOUTS["navigation"],
+                )
+            except Exception as e:
+                if "interrupted by another navigation" in str(e):
+                    log.info(f"⚠ Навигация прервана редиректом. Текущий URL: {page.url}")
+                    try:
+                        page.wait_for_load_state("domcontentloaded", timeout=10000)
+                    except:
+                        pass
+                else:
+                    raise e
+            # === Конец обработки ===
+
             time.sleep(3)
 
             card_id = get_card_id(page, holder)
